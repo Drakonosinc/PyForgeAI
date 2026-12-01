@@ -5,6 +5,7 @@ import numpy as np
 
 from ..Interfaces.IAIModel import IAIModel
 from ..Models.Model_Builder import get_weights_np, load_tensorflow, set_weights_np
+from ..Serialization.Model_Serializer import load_model, save_model
 
 
 class TensorFlowAdapter(IAIModel):
@@ -22,19 +23,10 @@ class TensorFlowAdapter(IAIModel):
         return out.numpy().flatten()
 
     def save(self, path: str) -> None:
-        if path.endswith(".npz"):
-            weights = get_weights_np(self.model)
-            np.savez(path, *weights)
-        elif hasattr(self.model, "save"):
-            self.model.save(path)
+        save_model(self.model, path, allow_custom=True)
 
     def load(self, path: str) -> None:
-        if path.endswith(".npz"):
-            data = np.load(path)
-            keys = sorted(data.files, key=lambda k: int(k.replace("arr_", "")))
-            set_weights_np(self.model, [data[k] for k in keys])
-        else:
-            self.model = self.tf.keras.models.load_model(path)
+        load_model(path, model=self.model)
 
     def get_internal_model(self) -> Any:
         return self.model

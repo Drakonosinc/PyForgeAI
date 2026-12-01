@@ -6,7 +6,7 @@ import numpy as np
 
 
 class IEnvironment(ABC):
-    """Gym-style Reinforcement Learning environment interface for step-by-step training (DQN/Q-Learning)."""
+    """Gym-style Reinforcement Learning environment interface for step-by-step training."""
 
     @property
     @abstractmethod
@@ -17,7 +17,7 @@ class IEnvironment(ABC):
     @property
     @abstractmethod
     def action_size(self) -> int:
-        """Number of discrete actions available to the agent."""
+        """Number of discrete actions (or continuous action dimensions) available to the agent."""
         pass
 
     @abstractmethod
@@ -26,8 +26,14 @@ class IEnvironment(ABC):
         pass
 
     @abstractmethod
-    def step(self, action: int) -> tuple[np.ndarray, float, bool, dict[str, Any]]:
-        """Execute one environment step and return (next_state, reward, done, info)."""
+    def step(
+        self, action: Any
+    ) -> (
+        tuple[np.ndarray, float, bool]
+        | tuple[np.ndarray, float, bool, dict[str, Any]]
+        | tuple[np.ndarray, float, bool, bool, dict[str, Any]]
+    ):
+        """Execute one environment step and return (next_state, reward, done[, info]) or 5-tuple (obs, reward, terminated, truncated, info)."""
         pass
 
     def should_stop(self) -> bool:
@@ -44,10 +50,7 @@ class IFitnessEnvironment(ABC):
         pass
 
     def evaluate_population(self, population: list[Any]) -> list[float] | None:
-        """Optional batch hook: evaluate an entire population simultaneously and return per-model scores.
-
-        Returns `None` by default, indicating the trainer should call `evaluate_model` individually.
-        """
+        """Optional batch hook: evaluate an entire population simultaneously and return per-model scores."""
         return None
 
     def should_stop(self) -> bool:
@@ -59,5 +62,5 @@ class IFitnessEnvironment(ABC):
         pass
 
     def on_best_model(self, model: Any) -> None:
-        """Optional lifecycle hook invoked when a new best model is found or training finishes."""
+        """Optional lifecycle hook invoked whenever a new best model is found."""
         pass

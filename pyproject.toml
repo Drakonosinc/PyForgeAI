@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyforgeai-engine"
-version = "1.1.0"
+version = "2.0.0"
 description = "A modular, multi-backend game AI training and inference library featuring Neuroevolution (Genetic Algorithms) and Deep Q-Learning (DQN) for Pygame and Python simulations."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,7 +26,7 @@ keywords = [
     "neural-network",
 ]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
@@ -40,15 +40,22 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.24.0",
-    "torch>=2.0.0",
+    "torch>=2.6.0",
 ]
 
 [project.optional-dependencies]
 tensorflow = [
-    "tensorflow>=2.12.0",
+    "tensorflow>=2.16.0",
+]
+pygame = [
+    "pygame-ce>=2.5.0",
+]
+gymnasium = [
+    "gymnasium>=0.29.0",
 ]
 dev = [
     "pytest>=7.0.0",
+    "ruff>=0.6.0",
 ]
 
 [project.urls]
@@ -58,3 +65,10 @@ Documentation = "https://deepwiki.com/Drakonosinc/PyForgeAI"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+pyforgeai = ["py.typed"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"

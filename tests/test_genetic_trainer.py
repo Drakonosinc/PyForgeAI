@@ -2,7 +2,6 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock
 import numpy as np
 
 SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -18,9 +17,9 @@ from pyforgeai import (
     genetic_algorithm,
     get_weights_np,
     initialize_population,
-    load_genetic_model,
+    load_model,
     mutate,
-    save_genetic_model,
+    save_model,
     select_parents,
     set_weights_np,
 )
@@ -69,7 +68,6 @@ class TestGeneticTrainer(unittest.TestCase):
             verbose=False,
         )
 
-        # Constant fitness triggers adaptive mutation increase and early stopping after patience=2
         result = trainer.train_with_result(lambda model: 10.0)
         self.assertIsInstance(result.best_model, SimpleNN_Pytorch)
         self.assertTrue(result.stopped_early)
@@ -81,7 +79,7 @@ class TestGeneticTrainer(unittest.TestCase):
         gen_seen = []
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            path = os.path.join(tmp_dir, "ga.pth")
+            path = os.path.join(tmp_dir, "ga.pyforge")
             best = genetic_algorithm(
                 target=lambda model: 25.0,
                 type_model="Pytorch",
@@ -99,7 +97,6 @@ class TestGeneticTrainer(unittest.TestCase):
             self.assertIs(best_holder.get("best"), best)
             self.assertEqual(gen_seen, [0, 1])
 
-            # Also verify batch_fitness_fn (multi-agent / vectorized population evaluation)
             best_batch = genetic_algorithm(
                 batch_fitness_fn=lambda pop: [float(i + 1) for i in range(len(pop))],
                 type_model="Pytorch",
@@ -113,8 +110,8 @@ class TestGeneticTrainer(unittest.TestCase):
             )
             self.assertIsNotNone(best_batch)
 
-            save_genetic_model(best, optimizer=None, path=path)
-            loaded = load_genetic_model(path, "Pytorch", self.input_size, self.output_size, hidden_sizes=self.hidden_sizes)
+            save_model(best, path)
+            loaded = load_model(path, "Pytorch", input_size=self.input_size, output_size=self.output_size, hidden_sizes=self.hidden_sizes)
             for w1, w2 in zip(get_weights_np(best), get_weights_np(loaded)):
                 np.testing.assert_allclose(w1, w2, rtol=1e-5)
 

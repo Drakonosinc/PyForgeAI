@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import sys
 import tempfile
@@ -20,9 +21,10 @@ from pyforgeai import (
     clone_model,
     get_weights_np,
     infer_architecture,
-    set_weights_np,
     wrap_model,
 )
+
+HAS_TF = importlib.util.find_spec("tensorflow") is not None
 
 
 class TestModelsAndAdapters(unittest.TestCase):
@@ -33,7 +35,7 @@ class TestModelsAndAdapters(unittest.TestCase):
         self.assertEqual(out_default.shape, (1, 2))
         self.assertIsNotNone(net_default.activations)
         self.assertEqual(net_default.activations.shape, (1, 128))
-        self.assertIs(net_default.fc1, net_default.hidden_layers[0])
+        self.assertEqual(len(net_default.state_dict()), 4)
 
         net_custom = SimpleNN(input_size=6, output_size=3, hidden_sizes=[16, 8, 4], activation="tanh")
         x_custom = torch.randn(4, 6)
@@ -50,7 +52,7 @@ class TestModelsAndAdapters(unittest.TestCase):
         self.assertIsNone(net_fast.activations)
 
     def test_clone_and_infer_architecture(self):
-        orig = build_model("Pytorch", 5, 3, hidden_sizes=[12, 6])
+        orig = build_model("Pytorch", 5, 3, hidden_sizes=[12, 6], activation="leaky_relu", output_activation="tanh")
         backend, in_sz, out_sz, hidden = infer_architecture(orig)
         self.assertEqual(backend, "Pytorch")
         self.assertEqual(in_sz, 5)
@@ -59,6 +61,8 @@ class TestModelsAndAdapters(unittest.TestCase):
 
         cloned = clone_model(orig)
         self.assertIsNot(orig, cloned)
+        self.assertEqual(cloned.activation_name, "leaky_relu")
+        self.assertEqual(cloned.output_activation_name, "tanh")
         for w1, w2 in zip(get_weights_np(orig), get_weights_np(cloned)):
             np.testing.assert_allclose(w1, w2)
 
@@ -76,7 +80,7 @@ class TestModelsAndAdapters(unittest.TestCase):
         self.assertIsNotNone(adapter.get_activations())
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            path = os.path.join(tmp_dir, "adapter_weights.pth")
+            path = os.path.join(tmp_dir, "adapter_weights.pyforge")
             adapter.save(path)
 
             new_adapter = PyTorchAdapter(SimpleNN_Pytorch(input_size=6, output_size=2, hidden_sizes=[8]))
@@ -91,26 +95,22 @@ class TestModelsAndAdapters(unittest.TestCase):
         controller = AIController(
             state_provider=lambda: np.array([0.5, -0.5], dtype=np.float32),
             action_dispatcher=lambda act: dispatched.append(act),
-            output_size=4,
         )
         controller.set_model(mock)
         chosen = controller.select_action()
         self.assertEqual(chosen, 1)
         self.assertEqual(dispatched, [1])
 
+    @unittest.skipIf(not HAS_TF, "TensorFlow is not installed in the current environment.")
     def test_tensorflow_network_and_adapter_if_installed(self):
-        try:
-            import tensorflow as tf
-            from pyforgeai import SimpleNN_Tensorflow
+        from pyforgeai import SimpleNN_Tensorflow
 
-            net_tf = SimpleNN_Tensorflow(input_size=6, output_size=2, hidden_sizes=[16, 8])
-            adapter = TensorFlowAdapter(net_tf)
-            state = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
-            out = adapter.predict(state)
-            self.assertEqual(out.shape, (2,))
-            self.assertIs(wrap_model(net_tf).get_internal_model(), net_tf)
-        except ImportError:
-            self.skipTest("TensorFlow is not installed in the current environment.")
+        net_tf = SimpleNN_Tensorflow(input_size=6, output_size=2, hidden_sizes=[16, 8])
+        adapter = TensorFlowAdapter(net_tf)
+        state = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
+        out = adapter.predict(state)
+        self.assertEqual(out.shape, (2,))
+        self.assertIs(wrap_model(net_tf).get_internal_model(), net_tf)
 
 
 if __name__ == "__main__":

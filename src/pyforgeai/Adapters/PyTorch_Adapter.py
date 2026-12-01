@@ -5,6 +5,20 @@ import torch
 
 from ..Interfaces.IAIModel import IAIModel
 from ..Models.Model_Builder import get_weights_np, set_weights_np
+from ..Serialization.Model_Serializer import load_model, save_model
+
+_GPU_PARAM_THRESHOLD = 65_536
+
+
+def resolve_torch_device(model: torch.nn.Module, device: str | torch.device | None = None) -> torch.device:
+    """Choose CPU automatically for small MLPs where GPU transfer overhead dominates, unless explicitly overridden."""
+    if device is not None:
+        return torch.device(device)
+    if torch.cuda.is_available():
+        total_params = sum(p.numel() for p in model.parameters())
+        if total_params >= _GPU_PARAM_THRESHOLD:
+            return torch.device("cuda")
+    return torch.device("cpu")
 
 
 class PyTorchAdapter(IAIModel):
@@ -12,10 +26,7 @@ class PyTorchAdapter(IAIModel):
 
     def __init__(self, model: torch.nn.Module, device: str | torch.device | None = None) -> None:
         self.model = model
-        if device is None:
-            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        else:
-            self.device = torch.device(device)
+        self.device = resolve_torch_device(model, device=device)
         self.model.to(self.device)
 
     def predict(self, state: np.ndarray | list[float]) -> np.ndarray:
@@ -27,12 +38,11 @@ class PyTorchAdapter(IAIModel):
             return output.detach().cpu().numpy().flatten()
 
     def save(self, path: str) -> None:
-        torch.save(self.model.state_dict(), path)
+        save_model(self.model, path, allow_custom=True)
 
     def load(self, path: str) -> None:
-        checkpoint = torch.load(path, map_location=self.device)
-        state_dict = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-        self.model.load_state_dict(state_dict)
+        load_model(path, model=self.model)
+        self.model.to(self.device)
 
     def get_internal_model(self) -> torch.nn.Module:
         return self.model

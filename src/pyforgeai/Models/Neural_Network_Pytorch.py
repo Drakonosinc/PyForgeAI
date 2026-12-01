@@ -6,18 +6,21 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+SUPPORTED_ACTIVATIONS: tuple[str, ...] = ("relu", "tanh", "sigmoid", "leaky_relu", "elu")
 
 _ACTIVATION_MAP = {
     "relu": torch.relu,
     "tanh": torch.tanh,
     "sigmoid": torch.sigmoid,
-    "leaky_relu": F.leaky_relu,
-    "elu": F.elu,
+    "leaky_relu": lambda x: F.leaky_relu(x, negative_slope=0.01),
+    "elu": lambda x: F.elu(x, alpha=1.0),
 }
 
 
 class SimpleNN_Pytorch(nn.Module):
     """Configurable multi-layer perceptron in PyTorch with normalized activation tracking for HUD visualization."""
+
+    _is_pyforge_model: bool = True
 
     def __init__(
         self,
@@ -29,23 +32,26 @@ class SimpleNN_Pytorch(nn.Module):
         output_activation: str | None = None,
     ) -> None:
         super().__init__()
-        if input_size <= 0 or output_size <= 0:
+        if int(input_size) <= 0 or int(output_size) <= 0:
             raise ValueError("input_size and output_size must be positive integers.")
 
-        if hidden_sizes is None or len(hidden_sizes) == 0:
-            hidden_sizes = [128]
+        resolved_hidden = [128] if hidden_sizes is None else [int(h) for h in hidden_sizes]
+        if any(h <= 0 for h in resolved_hidden):
+            raise ValueError("All hidden layer sizes must be positive integers.")
 
         self.input_size = int(input_size)
         self.output_size = int(output_size)
-        self.hidden_sizes = [int(h) for h in hidden_sizes]
+        self.hidden_sizes = resolved_hidden
+
         self.activation_name = activation.lower()
         if self.activation_name not in _ACTIVATION_MAP:
-            raise ValueError(f"Unsupported activation '{activation}'. Choose from {list(_ACTIVATION_MAP.keys())}.")
+            raise ValueError(f"Unsupported activation '{activation}'. Choose from {list(SUPPORTED_ACTIVATIONS)}.")
         self._activation_fn = _ACTIVATION_MAP[self.activation_name]
+
         self.output_activation_name = output_activation.lower() if output_activation else None
         if self.output_activation_name is not None and self.output_activation_name not in _ACTIVATION_MAP:
             raise ValueError(
-                f"Unsupported output_activation '{output_activation}'. Choose from {list(_ACTIVATION_MAP.keys())}."
+                f"Unsupported output_activation '{output_activation}'. Choose from {list(SUPPORTED_ACTIVATIONS)}."
             )
         self._output_activation_fn = (
             _ACTIVATION_MAP[self.output_activation_name] if self.output_activation_name else None
@@ -59,14 +65,6 @@ class SimpleNN_Pytorch(nn.Module):
             in_features = h
 
         self.output_layer = nn.Linear(in_features, self.output_size)
-        # Aliases preserved for HUD weight inspection & legacy compatibility
-        self.fc1 = self.hidden_layers[0]
-        if len(self.hidden_layers) >= 2:
-            self.fc2 = self.hidden_layers[1]
-            self.fc3 = self.output_layer
-        else:
-            self.fc2 = self.output_layer
-            self.fc3 = self.output_layer
         self.activations: np.ndarray | None = None
         self.layer_activations: list[np.ndarray] | None = None
 
@@ -88,10 +86,11 @@ class SimpleNN_Pytorch(nn.Module):
         is_single = x.dim() == 1 or (x.dim() >= 2 and x.shape[0] == 1)
         should_record = self.record_activations and (is_single or self.layer_activations is None)
 
+        recorded_layers: list[np.ndarray] = []
         if should_record:
             with torch.no_grad():
                 x0 = x if x.dim() == 1 else x[0]
-                recorded_layers: list[np.ndarray] = [self._normalize_vec(x0.detach().cpu().numpy())]
+                recorded_layers.append(self._normalize_vec(x0.detach().cpu().numpy()))
 
         for i, layer in enumerate(self.hidden_layers):
             x = self._activation_fn(layer(x))
@@ -110,11 +109,13 @@ class SimpleNN_Pytorch(nn.Module):
         if should_record:
             with torch.no_grad():
                 o0 = out if out.dim() == 1 else out[0]
-                recorded_layers.append(self._normalize_vec(o0.detach().cpu().numpy()))
+                norm_o = self._normalize_vec(o0.detach().cpu().numpy())
+                recorded_layers.append(norm_o)
+                if not self.hidden_layers:
+                    self.activations = norm_o.reshape(1, -1)
                 self.layer_activations = recorded_layers
 
         return out
 
 
-# Alias for backward compatibility with projects importing SimpleNN directly
 SimpleNN = SimpleNN_Pytorch

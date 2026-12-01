@@ -6,13 +6,51 @@ import numpy as np
 from ..Interfaces.IEnvironment import IEnvironment, IFitnessEnvironment
 
 
-class FunctionalFitnessEnvironment(IFitnessEnvironment):
-    """Domain-agnostic adapter turning pure Python callables into an `IFitnessEnvironment`.
+def unpack_step_result(
+    step_out: tuple[Any, ...],
+) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+    """Normalize a 3-, 4-, or 5-tuple environment step output into (next_state, reward, terminated, truncated, info)."""
+    n = len(step_out)
+    if n == 3:
+        next_state, reward, done = step_out
+        return (
+            np.array(next_state, dtype=np.float32, copy=True),
+            float(reward),
+            bool(done),
+            False,
+            {},
+        )
+    if n == 4:
+        next_state, reward, done, info = step_out
+        info_dict = dict(info) if isinstance(info, dict) else {}
+        if "terminated" in info_dict or "truncated" in info_dict:
+            terminated = bool(info_dict.get("terminated", done))
+            truncated = bool(info_dict.get("truncated", False))
+        else:
+            terminated = bool(done)
+            truncated = False
+        return (
+            np.array(next_state, dtype=np.float32, copy=True),
+            float(reward),
+            terminated,
+            truncated,
+            info_dict,
+        )
+    if n == 5:
+        next_state, reward, terminated, truncated, info = step_out
+        info_dict = dict(info) if isinstance(info, dict) else {}
+        return (
+            np.array(next_state, dtype=np.float32, copy=True),
+            float(reward),
+            bool(terminated),
+            bool(truncated),
+            info_dict,
+        )
+    raise ValueError(f"Expected step() to return a 3-, 4-, or 5-tuple, got length {n}.")
 
-    Supports both single-agent evaluation (`fitness_fn(model) -> float`) and vectorized/multi-agent
-    population evaluation (`batch_fitness_fn(population_list) -> list[float]`), without assuming
-    any specific application or game object structure.
-    """
+
+class FunctionalFitnessEnvironment(IFitnessEnvironment):
+    """Domain-agnostic adapter turning pure Python callables into an `IFitnessEnvironment`."""
 
     def __init__(
         self,
@@ -43,8 +81,12 @@ class FunctionalFitnessEnvironment(IFitnessEnvironment):
         if callable(self.target):
             return float(self.target(model))
         if self._batch_fitness_fn is not None:
-            scores = self._batch_fitness_fn([model])
-            return float(scores[0]) if len(scores) > 0 else 0.0
+            scores = list(self._batch_fitness_fn([model]))
+            if len(scores) != 1:
+                raise ValueError(
+                    f"batch_fitness_fn returned {len(scores)} scores for 1 model; expected 1."
+                )
+            return float(scores[0])
         raise RuntimeError("No single-model evaluation function configured.")
 
     def is_batch_population_target(self) -> bool:
@@ -52,13 +94,12 @@ class FunctionalFitnessEnvironment(IFitnessEnvironment):
         if self._batch_fitness_fn is not None:
             return True
         if isinstance(self.target, IFitnessEnvironment):
-            # Check if subclass overrides evaluate_population
             return type(self.target).evaluate_population is not IFitnessEnvironment.evaluate_population
         return False
 
     def evaluate_population(self, population: list[Any]) -> list[float] | None:
         if self._batch_fitness_fn is not None:
-            scores = self._batch_fitness_fn(list(population))
+            scores = list(self._batch_fitness_fn(list(population)))
             return [float(s) for s in scores]
         if isinstance(self.target, IFitnessEnvironment):
             return self.target.evaluate_population(list(population))
@@ -71,27 +112,22 @@ class FunctionalFitnessEnvironment(IFitnessEnvironment):
         return [self.evaluate_model(m) for m in population]
 
     def should_stop(self) -> bool:
-        if self._stop_fn is not None:
-            return bool(self._stop_fn())
-        if isinstance(self.target, IFitnessEnvironment):
-            return bool(self.target.should_stop())
-        return False
+        stop_local = bool(self._stop_fn()) if self._stop_fn is not None else False
+        stop_target = bool(self.target.should_stop()) if isinstance(self.target, IFitnessEnvironment) else False
+        return stop_local or stop_target
 
     def on_generation_start(self, generation: int) -> None:
+        gen = int(generation)
+        if isinstance(self.target, IFitnessEnvironment):
+            self.target.on_generation_start(gen)
         if self._on_generation_fn is not None:
-            self._on_generation_fn(int(generation))
-        elif isinstance(self.target, IFitnessEnvironment):
-            self.target.on_generation_start(int(generation))
+            self._on_generation_fn(gen)
 
     def on_best_model(self, model: Any) -> None:
+        if isinstance(self.target, IFitnessEnvironment):
+            self.target.on_best_model(model)
         if self._on_best_fn is not None:
             self._on_best_fn(model)
-        elif isinstance(self.target, IFitnessEnvironment):
-            self.target.on_best_model(model)
-
-
-# Alias kept for backward import compatibility
-GameFitnessBridge = FunctionalFitnessEnvironment
 
 
 class CallbackRLEnvironment(IEnvironment):
@@ -102,9 +138,16 @@ class CallbackRLEnvironment(IEnvironment):
         state_size: int,
         action_size: int,
         reset_fn: Callable[[], np.ndarray],
-        step_fn: Callable[[int], tuple[np.ndarray, float, bool] | tuple[np.ndarray, float, bool, dict[str, Any]]],
+        step_fn: Callable[
+            [Any],
+            tuple[np.ndarray, float, bool]
+            | tuple[np.ndarray, float, bool, dict[str, Any]]
+            | tuple[np.ndarray, float, bool, bool, dict[str, Any]],
+        ],
         stop_fn: Callable[[], bool] | None = None,
     ) -> None:
+        if int(state_size) <= 0 or int(action_size) <= 0:
+            raise ValueError("state_size and action_size must be positive integers.")
         self._state_size = int(state_size)
         self._action_size = int(action_size)
         self._reset_fn = reset_fn
@@ -120,16 +163,11 @@ class CallbackRLEnvironment(IEnvironment):
         return self._action_size
 
     def reset(self) -> np.ndarray:
-        return np.asarray(self._reset_fn(), dtype=np.float32)
+        return np.array(self._reset_fn(), dtype=np.float32, copy=True)
 
-    def step(self, action: int) -> tuple[np.ndarray, float, bool, dict[str, Any]]:
-        result = self._step_fn(int(action))
-        if len(result) == 3:
-            next_state, reward, done = result
-            info: dict[str, Any] = {}
-        else:
-            next_state, reward, done, info = result
-        return np.asarray(next_state, dtype=np.float32), float(reward), bool(done), info
+    def step(self, action: Any) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+        result = self._step_fn(action)
+        return unpack_step_result(result)
 
     def should_stop(self) -> bool:
         return bool(self._stop_fn()) if self._stop_fn is not None else False

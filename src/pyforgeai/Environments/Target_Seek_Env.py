@@ -30,14 +30,20 @@ class TargetSeekEnvironment(IEnvironment, IFitnessEnvironment):
         dy = self.target_y - self.agent_y
         return np.array([self.agent_y, self.target_y, dy, self.target_vy], dtype=np.float32)
 
-    def reset(self) -> np.ndarray:
+    def get_observation(self) -> np.ndarray:
+        """Return the current observation vector without resetting the episode."""
+        return self._get_obs()
+
+    def reset(self, seed: int | None = None) -> np.ndarray:
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
         self.agent_y = float(self.rng.uniform(0.1, 0.9))
         self.target_y = float(self.rng.uniform(0.1, 0.9))
         self.target_vy = float(self.rng.choice([-0.03, 0.03]))
         self.steps = 0
         return self._get_obs()
 
-    def step(self, action: int) -> tuple[np.ndarray, float, bool, dict[str, Any]]:
+    def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         if action == 0:
             self.agent_y = max(0.0, self.agent_y - 0.05)
         elif action == 2:
@@ -54,16 +60,17 @@ class TargetSeekEnvironment(IEnvironment, IFitnessEnvironment):
         if distance < 0.08:
             reward += 1.0
 
-        done = self.steps >= self.max_steps
-        return self._get_obs(), float(reward), done, {"distance": distance}
+        truncated = self.steps >= self.max_steps
+        return self._get_obs(), float(reward), False, truncated, {"distance": distance}
 
-    def evaluate_model(self, model: Any) -> float:
-        adapter = wrap_model(model, output_size=self.action_size)
-        state = self.reset()
+    def evaluate_model(self, model: Any, seed: int | None = None) -> float:
+        adapter = wrap_model(model)
+        state = self.reset(seed=seed)
         total_reward = 0.0
         done = False
         while not done:
-            action = adapter.predict_action(state, deterministic=True)
-            state, reward, done, _ = self.step(action)
+            action = int(adapter.predict_action(state, deterministic=True))
+            state, reward, terminated, truncated, _ = self.step(action)
             total_reward += reward
+            done = terminated or truncated
         return float(total_reward)

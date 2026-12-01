@@ -34,26 +34,6 @@ class TestFactoryAndEnvironments(unittest.TestCase):
         q_trainer = factory.create_QLearningTrainer(episodes=3)
         self.assertIsInstance(q_trainer, QLearningTrainer)
 
-    def test_factory_from_game_config_dict(self):
-        factory = AIFactory()
-        config_ai = {
-            "type_training": {"Genetic": False, "Q-learning": True},
-            "type_model": {"Pytorch": True, "Tensorflow": False},
-            "nn": {"hidden_layers": 2, "neurons_per_layer": 8},
-            "q_learning": {
-                "episodes": 5,
-                "learning_rate": 0.001,
-                "gamma": 0.95,
-                "epsilon_start": 1.0,
-                "epsilon_end": 0.05,
-                "epsilon_decay": 0.99,
-            },
-            "model_save": False,
-        }
-        trainer = factory.create_Trainer_from_game_config(config_ai, input_size=6, output_size=2, verbose=False)
-        self.assertIsInstance(trainer, QLearningTrainer)
-        self.assertEqual(trainer.episodes, 5)
-
     def test_callback_rl_environment(self):
         step_counter = {"n": 0}
 
@@ -69,9 +49,11 @@ class TestFactoryAndEnvironments(unittest.TestCase):
         env = CallbackRLEnvironment(state_size=3, action_size=2, reset_fn=reset_fn, step_fn=step_fn)
         s0 = env.reset()
         self.assertEqual(s0.shape, (3,))
-        s1, r, done, _ = env.step(1)
+        s1, r, terminated, truncated, _ = env.step(1)
         self.assertEqual(r, 1.5)
-        self.assertFalse(done)
+        self.assertFalse(terminated)
+        self.assertFalse(truncated)
+        self.assertEqual(s1.shape, (3,))
 
     def test_target_seek_environment(self):
         env = TargetSeekEnvironment(max_steps=10, seed=123)

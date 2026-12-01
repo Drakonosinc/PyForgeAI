@@ -2,7 +2,6 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock
 import numpy as np
 
 SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -14,9 +13,9 @@ from pyforgeai import (
     QLearningTrainer,
     ReplayMemory,
     TargetSeekEnvironment,
-    load_qlearning_model,
+    load_model,
     q_learning_algorithm,
-    save_qlearning_model,
+    save_model,
 )
 
 
@@ -91,9 +90,9 @@ class TestQLearningTrainer(unittest.TestCase):
         self.assertEqual(episodes_seen, [0, 1])
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            path = os.path.join(tmp_dir, "q_model.pth")
-            save_qlearning_model(best, optimizer=None, path=path)
-            loaded = load_qlearning_model(path, "Pytorch", input_size=6, output_size=2, hidden_sizes=[8, 8])
+            path = os.path.join(tmp_dir, "q_model.pyforge")
+            save_model(best, path)
+            loaded = load_model(path, "Pytorch", input_size=6, output_size=2, hidden_sizes=[8, 8])
             self.assertIsNotNone(loaded)
             for p1, p2 in zip(best.parameters(), loaded.parameters()):
                 np.testing.assert_allclose(p1.detach().cpu().numpy(), p2.detach().cpu().numpy())

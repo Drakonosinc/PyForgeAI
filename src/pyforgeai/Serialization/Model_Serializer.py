@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import io
+import json
+import math
 import os
-from dataclasses import dataclass
+import tempfile
+import zipfile
 from typing import Any, Sequence
 import numpy as np
 
@@ -12,403 +16,425 @@ except ImportError:
 
 from ..Models.Model_Builder import (
     build_model,
-    ensure_built_if_tf,
+    from_canonical_weights,
     get_weights_np,
     infer_architecture,
+    is_pyforge_model,
     is_tf_model,
     is_torch_model,
     load_tensorflow,
+    normalize_backend_name,
     set_weights_np,
+    to_canonical_weights,
 )
+
+PYFORGE_FORMAT_VERSION = 2
+
+
+def _validate_path(path: Any) -> str:
+    if path is None or not isinstance(path, (str, os.PathLike)):
+        raise ValueError(f"Expected a valid file path (str or PathLike), got {type(path).__name__}.")
+    path_str = os.fspath(path)
+    if not str(path_str).strip():
+        raise ValueError("Checkpoint path cannot be empty.")
+    return str(path_str)
+
+
+def _atomic_write_zip(path: str, manifest: dict[str, Any], weights: Sequence[np.ndarray]) -> None:
+    abs_path = os.path.abspath(path)
+    parent_dir = os.path.dirname(abs_path)
+    if parent_dir and not os.path.exists(parent_dir):
+        os.makedirs(parent_dir, exist_ok=True)
+
+    fd, tmp_path = tempfile.mkstemp(dir=parent_dir or ".", prefix=".pyforge_", suffix=".tmp")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
+            for idx, w in enumerate(weights):
+                buf = io.BytesIO()
+                np.save(buf, np.asarray(w, dtype=np.float32), allow_pickle=False)
+                zf.writestr(f"weights/w_{idx}.npy", buf.getvalue())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _read_pyforge_zip(path: str) -> tuple[dict[str, Any], list[np.ndarray]]:
+    with zipfile.ZipFile(path, mode="r") as zf:
+        if "manifest.json" not in zf.namelist():
+            raise ValueError(f"Archive '{path}' is not a PyForgeAI v2 checkpoint (missing manifest.json).")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        num_weights = int(manifest.get("num_weights", 0))
+        weights: list[np.ndarray] = []
+        for idx in range(num_weights):
+            entry = f"weights/w_{idx}.npy"
+            if entry not in zf.namelist():
+                raise ValueError(f"Corrupted checkpoint '{path}': missing tensor '{entry}'.")
+            raw_bytes = zf.read(entry)
+            arr = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
+            weights.append(np.asarray(arr, dtype=np.float32))
+    return manifest, weights
+
+
+def inspect_checkpoint(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Inspect a saved checkpoint file without constructing a full model."""
+    resolved = _validate_path(path)
+    if not os.path.exists(resolved):
+        raise FileNotFoundError(f"Checkpoint file not found: '{resolved}'")
+
+    if zipfile.is_zipfile(resolved):
+        with zipfile.ZipFile(resolved, mode="r") as zf:
+            names = zf.namelist()
+            if "manifest.json" in names:
+                return json.loads(zf.read("manifest.json").decode("utf-8"))
+            if any(n.endswith(".npy") for n in names):
+                return {"format": "legacy_npz", "best_score": None}
+    return {"format": "legacy_pth", "best_score": None}
 
 
 def save_model(
     model: Any,
-    path: Any = None,
-    optimizer: Any = None,
+    path: str | os.PathLike[str],
+    *,
     metadata: dict[str, Any] | None = None,
-) -> None:
-    """Save a PyTorch or TensorFlow model (and optional optimizer/metadata) to disk.
+    best_score: float | None = None,
+    trainer_state: dict[str, Any] | None = None,
+    only_if_better: bool = False,
+    allow_custom: bool = False,
+) -> bool:
+    """Save a model in the unified pickle-free PyForgeAI v2 archive format using atomic replacement.
 
-    Supports both `save_model(model, path, optimizer=None)` and legacy
-    `save_model(model, optimizer, path)` call signatures.
+    Returns True if the checkpoint was written, or False if skipped because `only_if_better=True`
+    and an existing checkpoint has an equal or higher `best_score`.
     """
-    if not isinstance(path, (str, os.PathLike)) and isinstance(optimizer, (str, os.PathLike)):
-        path, optimizer = optimizer, path
-    path = str(path)
+    resolved_path = _validate_path(path)
+    inner = model.get_internal_model() if hasattr(model, "get_internal_model") else model
+    if inner is None:
+        raise TypeError("Cannot save a model whose internal model is None (e.g., MockAdapter).")
 
-    if hasattr(model, "get_internal_model"):
-        model = model.get_internal_model()
+    if only_if_better and os.path.exists(resolved_path):
+        try:
+            existing = inspect_checkpoint(resolved_path)
+            existing_score = existing.get("best_score")
+        except Exception:
+            existing_score = None
+        if existing_score is not None and math.isfinite(float(existing_score)):
+            if best_score is None or not math.isfinite(float(best_score)) or float(best_score) <= float(existing_score):
+                return False
 
-    parent_dir = os.path.dirname(os.path.abspath(path))
-    if parent_dir and not os.path.exists(parent_dir):
-        os.makedirs(parent_dir, exist_ok=True)
+    score_val = float(best_score) if (best_score is not None and math.isfinite(float(best_score))) else None
 
-    if is_torch_model(model):
-        _, in_size, out_size, hidden = infer_architecture(model)
-        payload: dict[str, Any] = {
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict() if optimizer is not None and hasattr(optimizer, "state_dict") else {},
+    if is_pyforge_model(inner):
+        backend, in_size, out_size, hidden = infer_architecture(inner)
+        canonical_weights = to_canonical_weights(inner)
+        manifest: dict[str, Any] = {
+            "format": "pyforgeai",
+            "format_version": PYFORGE_FORMAT_VERSION,
+            "model_kind": "pyforge_mlp",
+            "backend": backend,
             "architecture": {
                 "input_size": in_size,
                 "output_size": out_size,
-                "hidden_sizes": hidden,
-                "activation": getattr(model, "activation_name", "relu"),
-                "output_activation": getattr(model, "output_activation_name", None),
+                "hidden_sizes": list(hidden),
+                "activation": str(getattr(inner, "activation_name", "relu")),
+                "output_activation": getattr(inner, "output_activation_name", None),
             },
+            "num_weights": len(canonical_weights),
+            "weight_shapes": [list(w.shape) for w in canonical_weights],
+            "best_score": score_val,
+            "metadata": metadata or {},
+            "trainer_state": trainer_state or {},
         }
-        if metadata:
-            payload["metadata"] = metadata
-        torch.save(payload, path)
-        return
+        _atomic_write_zip(resolved_path, manifest, canonical_weights)
+        return True
 
-    if is_tf_model(model):
-        weights = get_weights_np(model)
-        target_path = path if path.endswith(".npz") else path + ".npz"
-        np.savez(target_path, *weights)
-        return
+    if is_torch_model(inner) or is_tf_model(inner):
+        if not allow_custom:
+            raise TypeError(
+                f"Model '{type(inner).__name__}' is a custom model, not a PyForgeAI SimpleNN. "
+                "PyForgeAI cannot reconstruct arbitrary custom classes from disk automatically. "
+                "Pass `allow_custom=True` to `save_model(...)` and pass an instantiated model to "
+                "`load_model(path, model=my_model)` when loading."
+            )
+        backend = "Pytorch" if is_torch_model(inner) else "Tensorflow"
+        raw_weights = get_weights_np(inner)
+        manifest = {
+            "format": "pyforgeai",
+            "format_version": PYFORGE_FORMAT_VERSION,
+            "model_kind": "custom",
+            "backend": backend,
+            "custom_class": type(inner).__name__,
+            "num_weights": len(raw_weights),
+            "weight_shapes": [list(w.shape) for w in raw_weights],
+            "best_score": score_val,
+            "metadata": metadata or {},
+            "trainer_state": trainer_state or {},
+        }
+        _atomic_write_zip(resolved_path, manifest, raw_weights)
+        return True
 
-    raise TypeError(f"Unsupported model type for saving: {type(model).__name__}")
+    raise TypeError(f"Unsupported model type for saving: {type(inner).__name__}")
 
 
-def _filtered_torch_load(model: Any, state_dict: dict[str, Any]) -> None:
-    target_state = model.state_dict()
-    filtered = {
-        key: value
-        for key, value in state_dict.items()
-        if key in target_state and target_state[key].shape == value.shape
-    }
-    model.load_state_dict(filtered, strict=False)
+def _validate_explicit_arch(
+    arch: dict[str, Any],
+    input_size: int | None,
+    output_size: int | None,
+    hidden_sizes: Sequence[int] | None,
+) -> None:
+    ckpt_in = int(arch["input_size"])
+    ckpt_out = int(arch["output_size"])
+    ckpt_hidden = [int(h) for h in arch["hidden_sizes"]]
+    if input_size is not None and int(input_size) != ckpt_in:
+        raise ValueError(
+            f"Architecture mismatch: expected input_size={int(input_size)}, but checkpoint has input_size={ckpt_in}."
+        )
+    if output_size is not None and int(output_size) != ckpt_out:
+        raise ValueError(
+            f"Architecture mismatch: expected output_size={int(output_size)}, but checkpoint has output_size={ckpt_out}."
+        )
+    if hidden_sizes is not None and [int(h) for h in hidden_sizes] != ckpt_hidden:
+        raise ValueError(
+            f"Architecture mismatch: expected hidden_sizes={list(hidden_sizes)}, "
+            f"but checkpoint has hidden_sizes={ckpt_hidden}."
+        )
+
+
+def _load_legacy_npz(
+    path: str,
+    backend: str | None,
+    model: Any | None,
+    input_size: int | None,
+    output_size: int | None,
+    hidden_sizes: Sequence[int] | None,
+    record_activations: bool,
+) -> Any:
+    with np.load(path, allow_pickle=False) as data:
+        keys = sorted(data.files, key=lambda v: int(v.replace("arr_", "")) if v.startswith("arr_") else 0)
+        tf_weights = [np.asarray(data[k], dtype=np.float32).copy() for k in keys]
+
+    if not tf_weights:
+        raise ValueError(f"Legacy .npz archive '{path}' contains no weight arrays.")
+
+    if model is not None:
+        inner = model.get_internal_model() if hasattr(model, "get_internal_model") else model
+        if is_torch_model(inner):
+            canonical = [w.T.copy() if w.ndim == 2 else w.copy() for w in tf_weights]
+            set_weights_np(inner, canonical)
+        else:
+            set_weights_np(inner, tf_weights)
+        return model
+
+    in_sz = int(tf_weights[0].shape[0])
+    out_sz = int(tf_weights[-2].shape[1]) if len(tf_weights) >= 2 and tf_weights[-2].ndim == 2 else int(tf_weights[-1].shape[0])
+    inferred_hidden = [int(tf_weights[i].shape[1]) for i in range(0, max(0, len(tf_weights) - 2), 2)]
+    arch = {"input_size": in_sz, "output_size": out_sz, "hidden_sizes": inferred_hidden}
+    _validate_explicit_arch(arch, input_size, output_size, hidden_sizes)
+
+    target_backend = normalize_backend_name(backend or "Tensorflow")
+    built = build_model(
+        target_backend,
+        in_sz,
+        out_sz,
+        hidden_sizes=inferred_hidden,
+        record_activations=record_activations,
+    )
+    if target_backend == "Pytorch":
+        canonical = [w.T.copy() if w.ndim == 2 else w.copy() for w in tf_weights]
+        set_weights_np(built, canonical)
+    else:
+        set_weights_np(built, tf_weights)
+    return built
+
+
+def _strip_duplicate_fc_keys(state_dict: dict[str, Any]) -> dict[str, Any]:
+    has_hidden = any(k.startswith("hidden_layers.") for k in state_dict)
+    if not has_hidden:
+        return state_dict
+    return {k: v for k, v in state_dict.items() if not (k.startswith("fc") and "." in k and k.split(".")[0][2:].isdigit())}
+
+
+def _load_legacy_pth(
+    path: str,
+    backend: str | None,
+    model: Any | None,
+    input_size: int | None,
+    output_size: int | None,
+    hidden_sizes: Sequence[int] | None,
+    record_activations: bool,
+) -> Any:
+    if torch is None:
+        raise ImportError("PyTorch is required to load legacy .pth checkpoints.")
+
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f"Unsupported .pth checkpoint structure in '{path}'.")
+
+    raw_sd = checkpoint.get("model_state_dict", checkpoint)
+    if not isinstance(raw_sd, dict) or not raw_sd:
+        raise ValueError(f"Checkpoint '{path}' does not contain a valid state_dict.")
+
+    state_dict = _strip_duplicate_fc_keys(raw_sd)
+    arch_meta = checkpoint.get("architecture", {}) if "model_state_dict" in checkpoint else {}
+
+    if model is not None:
+        inner = model.get_internal_model() if hasattr(model, "get_internal_model") else model
+        if not is_torch_model(inner):
+            raise TypeError(
+                f"Cannot load legacy PyTorch .pth checkpoint into non-PyTorch model '{type(inner).__name__}'."
+            )
+        try:
+            inner.load_state_dict(state_dict, strict=True)
+        except RuntimeError as exc:
+            raise ValueError(f"Strict weight loading failed for '{path}': {exc}") from exc
+        return model
+
+    has_hidden = any(k.startswith("hidden_layers.") for k in state_dict)
+    if not has_hidden and "output_layer.weight" not in state_dict:
+        raise ValueError(
+            f"Legacy .pth checkpoint '{path}' does not match PyForgeAI MLP layers. "
+            "Pass your instantiated model via `load_model(path, model=my_model)`."
+        )
+
+    indices = sorted(
+        {
+            int(k.split(".")[1])
+            for k in state_dict
+            if k.startswith("hidden_layers.") and k.endswith(".weight")
+        }
+    )
+    inferred_hidden = [int(state_dict[f"hidden_layers.{idx}.weight"].shape[0]) for idx in indices]
+    if indices:
+        in_sz = int(state_dict[f"hidden_layers.{indices[0]}.weight"].shape[1])
+    else:
+        in_sz = int(state_dict["output_layer.weight"].shape[1])
+    out_sz = int(state_dict["output_layer.weight"].shape[0])
+
+    arch = {"input_size": in_sz, "output_size": out_sz, "hidden_sizes": inferred_hidden}
+    _validate_explicit_arch(arch, input_size, output_size, hidden_sizes)
+
+    saved_act = arch_meta.get("activation", "relu")
+    saved_out_act = arch_meta.get("output_activation", None)
+    torch_model = build_model(
+        "Pytorch",
+        in_sz,
+        out_sz,
+        hidden_sizes=inferred_hidden,
+        activation=saved_act,
+        output_activation=saved_out_act,
+        record_activations=record_activations,
+    )
+    try:
+        torch_model.load_state_dict(state_dict, strict=True)
+    except RuntimeError as exc:
+        raise ValueError(f"Strict weight loading failed for '{path}': {exc}") from exc
+
+    target_backend = normalize_backend_name(backend or "Pytorch")
+    if target_backend == "Tensorflow":
+        load_tensorflow(optional=False)
+        tf_model = build_model(
+            "Tensorflow",
+            in_sz,
+            out_sz,
+            hidden_sizes=inferred_hidden,
+            activation=saved_act,
+            output_activation=saved_out_act,
+            record_activations=record_activations,
+        )
+        canonical = to_canonical_weights(torch_model)
+        set_weights_np(tf_model, from_canonical_weights(canonical, "Tensorflow"))
+        return tf_model
+    return torch_model
 
 
 def load_model(
-    path: str,
-    model_or_type_model: Any = "Pytorch",
+    path: str | os.PathLike[str],
+    backend: str | None = None,
+    *,
+    model: Any | None = None,
     input_size: int | None = None,
     output_size: int | None = None,
-    optimizer: Any = None,
     hidden_sizes: Sequence[int] | None = None,
-    framework: str | None = None,
-) -> Any | None:
-    """Load a saved PyTorch or TensorFlow model with automatic architecture detection & legacy layer remapping.
+    record_activations: bool = True,
+) -> Any:
+    """Strictly load a saved model from a PyForgeAI archive (or legacy .npz/.pth checkpoint).
 
-    Supports both `load_model(path, type_model, input_size, output_size, optimizer)` and
-    legacy `load_model(path, input_size, output_size, optimizer=None)` call signatures.
+    Format is detected from file contents, not file extension. Architecture mismatches, missing files,
+    corrupted archives, and custom models loaded without an instance raise explicit exceptions.
     """
-    try:
-        # Handle legacy signature: load_model(path, input_size, output_size, optimizer=None)
-        if isinstance(model_or_type_model, int) and not isinstance(model_or_type_model, bool):
-            optimizer = output_size
-            output_size = input_size
-            input_size = model_or_type_model
-            model_or_type_model = framework if framework is not None else "Pytorch"
-        elif framework is not None and isinstance(model_or_type_model, str):
-            model_or_type_model = framework
+    resolved_path = _validate_path(path)
+    if not os.path.exists(resolved_path):
+        raise FileNotFoundError(f"Model checkpoint not found: '{resolved_path}'")
 
-        # Handle pre-instantiated model passed directly
-        if not isinstance(model_or_type_model, str):
-            model = model_or_type_model
-            if is_torch_model(model):
-                checkpoint = torch.load(path, map_location="cpu")
-                state_dict = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-                _filtered_torch_load(model, state_dict)
-                if optimizer is not None and isinstance(checkpoint, dict) and checkpoint.get("optimizer_state_dict"):
-                    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-                return model
-            if is_tf_model(model):
-                npz_path = path if path.endswith(".npz") else path + ".npz"
-                data = np.load(npz_path)
-                keys = sorted(data.files, key=lambda v: int(v.replace("arr_", "")))
-                set_weights_np(model, [data[k] for k in keys])
-                return model
-
-        type_model = str(model_or_type_model).strip().capitalize()
-
-        if type_model in ("Tensorflow", "Tf", "Keras"):
-            load_tensorflow(optional=False)
-            npz_candidate = path if path.endswith(".npz") else path + ".npz"
-            if os.path.exists(npz_candidate):
-                data = np.load(npz_candidate)
-                keys = sorted(data.files, key=lambda v: int(v.replace("arr_", "")))
-                weights = [data[k] for k in keys]
-                in_sz = int(weights[0].shape[0]) if weights and weights[0].ndim == 2 else int(input_size or 6)
-                out_sz = (
-                    int(weights[-2].shape[1])
-                    if len(weights) >= 2 and weights[-2].ndim == 2
-                    else int(output_size or weights[-1].shape[0])
-                )
-                inferred_hidden = [int(weights[i].shape[1]) for i in range(0, max(0, len(weights) - 2), 2)]
-                resolved_hidden = inferred_hidden if inferred_hidden else (list(hidden_sizes) if hidden_sizes else [128])
-                model = build_model("Tensorflow", in_sz, out_sz, hidden_sizes=resolved_hidden)
-                ensure_built_if_tf(model, in_sz)
-                set_weights_np(model, weights)
-                return model
-
-            # Fallback: if a PyTorch .pth checkpoint exists at `path`, convert its weights into TensorFlow
-            if os.path.exists(path) and torch is not None:
-                torch_model = load_model(
-                    path=path,
-                    model_or_type_model="Pytorch",
-                    input_size=input_size,
-                    output_size=output_size,
-                    hidden_sizes=hidden_sizes,
-                )
-                if torch_model is not None:
-                    _, t_in, t_out, t_hidden = infer_architecture(torch_model)
-                    torch_weights = get_weights_np(torch_model)
-                    tf_weights = [w.T.copy() if w.ndim == 2 else w.copy() for w in torch_weights]
-                    act_name = getattr(torch_model, "activation_name", "relu")
-                    tf_model = build_model("Tensorflow", t_in, t_out, hidden_sizes=t_hidden, activation=act_name)
-                    ensure_built_if_tf(tf_model, t_in)
-                    set_weights_np(tf_model, tf_weights)
-                    return tf_model
-
-            return None
-
-        if torch is None:
-            raise ImportError("PyTorch is not installed in the current environment.")
-
-        if not os.path.exists(path):
-            npz_candidate = path if path.endswith(".npz") else path + ".npz"
-            if os.path.exists(npz_candidate):
-                data = np.load(npz_candidate)
-                keys = sorted(data.files, key=lambda v: int(v.replace("arr_", "")))
-                tf_weights = [data[k] for k in keys]
-                in_sz = int(tf_weights[0].shape[0]) if tf_weights and tf_weights[0].ndim == 2 else int(input_size or 6)
-                out_sz = (
-                    int(tf_weights[-2].shape[1])
-                    if len(tf_weights) >= 2 and tf_weights[-2].ndim == 2
-                    else int(output_size or tf_weights[-1].shape[0])
-                )
-                inferred_hidden = [int(tf_weights[i].shape[1]) for i in range(0, max(0, len(tf_weights) - 2), 2)]
-                resolved_hidden = inferred_hidden if inferred_hidden else (list(hidden_sizes) if hidden_sizes else [128])
-                torch_model = build_model(type_model, in_sz, out_sz, hidden_sizes=resolved_hidden)
-                torch_weights = [w.T.copy() if w.ndim == 2 else w.copy() for w in tf_weights]
-                set_weights_np(torch_model, torch_weights)
-                return torch_model
-            return None
-
-        checkpoint = torch.load(path, map_location="cpu")
-        state_dict = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-        arch_meta = checkpoint.get("architecture", {}) if isinstance(checkpoint, dict) else {}
-
-        has_fc = any(k.startswith("fc") and "." in k and k.split(".")[0][2:].isdigit() for k in state_dict.keys())
-        has_hidden = any(k.startswith("hidden_layers.") for k in state_dict.keys())
-
-        resolved_in = int(input_size or arch_meta.get("input_size") or 6)
-        resolved_out = int(output_size or arch_meta.get("output_size") or 2)
-        saved_act = arch_meta.get("activation", "relu")
-        saved_out_act = arch_meta.get("output_activation", None)
-
-        if has_hidden:
-            indices = sorted({int(k.split(".")[1]) for k in state_dict.keys() if k.startswith("hidden_layers.")})
-            sizes: list[int] = []
-            for idx in indices:
-                w_key = f"hidden_layers.{idx}.weight"
-                if w_key in state_dict:
-                    sizes.append(int(state_dict[w_key].shape[0]))
-                    if idx == 0 and input_size is None:
-                        resolved_in = int(state_dict[w_key].shape[1])
-            if "output_layer.weight" in state_dict and output_size is None:
-                resolved_out = int(state_dict["output_layer.weight"].shape[0])
-            if not sizes:
-                sizes = list(hidden_sizes) if hidden_sizes else [128]
-            model = build_model(
-                type_model,
-                resolved_in,
-                resolved_out,
-                hidden_sizes=sizes,
-                activation=saved_act,
-                output_activation=saved_out_act,
+    if zipfile.is_zipfile(resolved_path):
+        with zipfile.ZipFile(resolved_path, mode="r") as zf:
+            names = zf.namelist()
+        if "manifest.json" not in names:
+            return _load_legacy_npz(
+                resolved_path,
+                backend=backend,
+                model=model,
+                input_size=input_size,
+                output_size=output_size,
+                hidden_sizes=hidden_sizes,
+                record_activations=record_activations,
             )
-            _filtered_torch_load(model, state_dict)
-        elif has_fc:
-            fc_indices = sorted(
-                {
-                    int(k.split(".")[0][2:])
-                    for k in state_dict.keys()
-                    if k.startswith("fc") and "." in k and k.split(".")[0][2:].isdigit() and k.endswith(".weight")
-                }
-            )
-            if len(fc_indices) >= 2:
-                hidden_fc = fc_indices[:-1]
-                out_fc = fc_indices[-1]
-                first_w = state_dict[f"fc{hidden_fc[0]}.weight"]
-                if input_size is None:
-                    resolved_in = int(first_w.shape[1])
-                out_w = state_dict[f"fc{out_fc}.weight"]
-                if output_size is None:
-                    resolved_out = int(out_w.shape[0])
-                inferred_hidden = [int(state_dict[f"fc{idx}.weight"].shape[0]) for idx in hidden_fc]
-                # Legacy 3-layer checkpoints (fc1, fc2, fc3) from Flappy_Ghost / Snake_Game / Ghost_Platform_Game
-                legacy_act = "leaky_relu" if len(fc_indices) >= 3 else "relu"
-                legacy_out_act = "tanh" if (len(fc_indices) >= 3 and resolved_out == 1) else None
-                model = build_model(
-                    type_model,
-                    resolved_in,
-                    resolved_out,
-                    hidden_sizes=inferred_hidden,
-                    activation=legacy_act,
-                    output_activation=legacy_out_act,
-                )
-                remapped: dict[str, Any] = {}
-                for h_pos, fc_idx in enumerate(hidden_fc):
-                    if f"fc{fc_idx}.weight" in state_dict:
-                        remapped[f"hidden_layers.{h_pos}.weight"] = state_dict[f"fc{fc_idx}.weight"]
-                    if f"fc{fc_idx}.bias" in state_dict:
-                        remapped[f"hidden_layers.{h_pos}.bias"] = state_dict[f"fc{fc_idx}.bias"]
-                if f"fc{out_fc}.weight" in state_dict:
-                    remapped["output_layer.weight"] = state_dict[f"fc{out_fc}.weight"]
-                if f"fc{out_fc}.bias" in state_dict:
-                    remapped["output_layer.bias"] = state_dict[f"fc{out_fc}.bias"]
-                _filtered_torch_load(model, remapped)
-            else:
-                any_w = next((v for k, v in state_dict.items() if k.endswith(".weight")), None)
-                first_hidden = int(any_w.shape[0]) if any_w is not None else 128
-                model = build_model(type_model, resolved_in, resolved_out, hidden_sizes=[first_hidden])
-                _filtered_torch_load(model, state_dict)
-        else:
-            model = build_model(type_model, resolved_in, resolved_out, hidden_sizes=hidden_sizes)
-            _filtered_torch_load(model, state_dict)
 
-        if optimizer is not None and isinstance(checkpoint, dict) and checkpoint.get("optimizer_state_dict"):
-            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        return model
-    except FileNotFoundError:
-        return None
-    except Exception:
-        return None
+        manifest, weights = _read_pyforge_zip(resolved_path)
+        model_kind = manifest.get("model_kind", "pyforge_mlp")
 
-
-# Backward-compatible aliases matching Pong_Game / Snake_Game signatures
-def save_genetic_model(model: Any, optimizer: Any, path: str) -> None:
-    save_model(model=model, path=path, optimizer=optimizer)
-
-
-def load_genetic_model(
-    path: str,
-    type_model: str,
-    input_size: int,
-    output_size: int,
-    optimizer: Any = None,
-    hidden_sizes: Sequence[int] | None = None,
-) -> Any | None:
-    return load_model(
-        path=path,
-        model_or_type_model=type_model,
-        input_size=input_size,
-        output_size=output_size,
-        optimizer=optimizer,
-        hidden_sizes=hidden_sizes,
-    )
-
-
-def save_qlearning_model(model: Any, optimizer: Any, path: str) -> None:
-    save_model(model=model, path=path, optimizer=optimizer)
-
-
-def load_qlearning_model(
-    path: str,
-    model_or_type_model: Any,
-    input_size: int | None = None,
-    output_size: int | None = None,
-    optimizer: Any = None,
-    hidden_sizes: Sequence[int] | None = None,
-) -> Any | None:
-    return load_model(
-        path=path,
-        model_or_type_model=model_or_type_model,
-        input_size=input_size,
-        output_size=output_size,
-        optimizer=optimizer,
-        hidden_sizes=hidden_sizes,
-    )
-
-
-@dataclass(slots=True)
-class AIModelLoadResult:
-    """Result object returned by AILoader when attempting to restore a trained model."""
-
-    model: Any = None
-    model_found: bool = False
-    error_message: str | None = None
-
-
-class AILoader:
-    """Configuration-driven model loader compatible with game context/config dictionaries."""
-
-    def __init__(
-        self,
-        context_or_config: Any,
-        input_size: int = 6,
-        output_size: int = 2,
-        relative_model_path: str = os.path.join("AI", "best_model.pth"),
-    ) -> None:
-        if hasattr(context_or_config, "base_dir") and hasattr(context_or_config, "config_AI"):
-            self.config = context_or_config
-        elif hasattr(context_or_config, "config"):
-            self.config = context_or_config.config
-        else:
-            self.config = context_or_config
-        self.base_dir = getattr(self.config, "base_dir", ".")
-        self.input_size = int(input_size)
-        self.output_size = int(output_size)
-        self.relative_model_path = relative_model_path
-
-    def _get_config_ai(self) -> dict[str, Any]:
-        if isinstance(self.config, dict):
-            return self.config.get("config_AI", self.config)
-        return getattr(self.config, "config_AI", {})
-
-    def _get_selected_training(self) -> str:
-        cfg_ai = self._get_config_ai()
-        training = next((k for k, v in cfg_ai.get("type_training", {}).items() if v), None)
-        if training is None:
-            raise ValueError("No valid training type was specified in config_AI['type_training'].")
-        return training
-
-    def _get_selected_model(self) -> str:
-        cfg_ai = self._get_config_ai()
-        model_type = next((k for k, v in cfg_ai.get("type_model", {}).items() if v), None)
-        if model_type is None:
-            raise ValueError("No valid model backend was specified in config_AI['type_model'].")
-        return model_type
-
-    def _get_hidden_architecture(self) -> list[int]:
-        cfg_ai = self._get_config_ai()
-        nn_cfg = cfg_ai.get("nn", {"hidden_layers": 2, "neurons_per_layer": 6})
-        neurons = int(nn_cfg.get("neurons_per_layer", 6))
-        layers = int(nn_cfg.get("hidden_layers", 2))
-        return [neurons] * layers
-
-    def load_model_result(self, custom_path: str | None = None) -> AIModelLoadResult:
-        model_path = custom_path or os.path.join(self.base_dir, self.relative_model_path)
-        try:
-            _ = self._get_selected_training()
-            model_type = self._get_selected_model()
-            arch = self._get_hidden_architecture()
-            if str(model_type).strip().capitalize() in ("Tensorflow", "Tf", "Keras"):
-                load_tensorflow(optional=False)
-            has_pth = os.path.exists(model_path)
-            has_npz = os.path.exists(model_path if str(model_path).endswith(".npz") else str(model_path) + ".npz")
-            if not has_pth and not has_npz:
-                return AIModelLoadResult(model=None, model_found=False, error_message=None)
-            model = load_model(
-                path=model_path,
-                model_or_type_model=model_type,
-                input_size=self.input_size,
-                output_size=self.output_size,
-                hidden_sizes=arch,
-            )
+        if model_kind == "custom":
             if model is None:
-                return AIModelLoadResult(
-                    model=None,
-                    model_found=False,
-                    error_message="Failed to deserialize the saved model file.",
+                custom_cls = manifest.get("custom_class", "CustomModel")
+                raise ValueError(
+                    f"Checkpoint '{resolved_path}' stores a custom model ({custom_cls}). "
+                    "Pass an instantiated model via `load_model(path, model=my_model)`."
                 )
-            return AIModelLoadResult(model=model, model_found=True, error_message=None)
-        except Exception as exc:
-            return AIModelLoadResult(model=None, model_found=False, error_message=str(exc))
+            set_weights_np(model, weights)
+            return model
 
-    def load_model(self, custom_path: str | None = None) -> Any | None:
-        return self.load_model_result(custom_path=custom_path).model
+        arch = manifest["architecture"]
+        _validate_explicit_arch(arch, input_size, output_size, hidden_sizes)
+
+        if model is not None:
+            inner = model.get_internal_model() if hasattr(model, "get_internal_model") else model
+            if is_pyforge_model(inner):
+                target_backend, m_in, m_out, m_hidden = infer_architecture(inner)
+                _validate_explicit_arch(arch, m_in, m_out, m_hidden)
+            elif is_torch_model(inner):
+                target_backend = "Pytorch"
+            elif is_tf_model(inner):
+                target_backend = "Tensorflow"
+            else:
+                raise TypeError(f"Unsupported target model type '{type(inner).__name__}'.")
+            set_weights_np(inner, from_canonical_weights(weights, target_backend))
+            return model
+
+        target_backend = normalize_backend_name(backend or manifest.get("backend", "Pytorch"))
+        built = build_model(
+            target_backend,
+            int(arch["input_size"]),
+            int(arch["output_size"]),
+            hidden_sizes=arch["hidden_sizes"],
+            activation=arch.get("activation", "relu"),
+            output_activation=arch.get("output_activation"),
+            record_activations=record_activations,
+        )
+        set_weights_np(built, from_canonical_weights(weights, target_backend))
+        return built
+
+    return _load_legacy_pth(
+        resolved_path,
+        backend=backend,
+        model=model,
+        input_size=input_size,
+        output_size=output_size,
+        hidden_sizes=hidden_sizes,
+        record_activations=record_activations,
+    )

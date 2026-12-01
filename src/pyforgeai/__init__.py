@@ -1,18 +1,14 @@
 """PyForgeAI: Modular Neuroevolution (Genetic Algorithms) and Deep Q-Learning library for Python."""
 
-import os
-
-os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
-
 from .Adapters import MockAdapter, PyTorchAdapter, TensorFlowAdapter, wrap_model
-from .AI_Controller import AIController, AIHandler
+from .AI_Controller import AIController
 from .AI_Factory import AIFactory
 from .Environments import (
     CallbackRLEnvironment,
     FunctionalFitnessEnvironment,
-    GameFitnessBridge,
+    GymnasiumEnvironment,
     TargetSeekEnvironment,
+    unpack_step_result,
 )
 from .Interfaces import (
     IAIModel,
@@ -23,26 +19,25 @@ from .Interfaces import (
     TrainingResult,
 )
 from .Models import (
+    SUPPORTED_ACTIVATIONS,
     SimpleNN,
     SimpleNN_Pytorch,
     SimpleNN_Tensorflow,
     build_model,
     clone_model,
+    from_canonical_weights,
     get_weights_np,
     infer_architecture,
+    is_pyforge_model,
     is_tf_model,
     is_torch_model,
     set_weights_np,
+    to_canonical_weights,
 )
 from .Serialization import (
-    AILoader,
-    AIModelLoadResult,
-    load_genetic_model,
+    inspect_checkpoint,
     load_model,
-    load_qlearning_model,
-    save_genetic_model,
     save_model,
-    save_qlearning_model,
 )
 from .Trainers import (
     CheckpointCallback,
@@ -52,32 +47,30 @@ from .Trainers import (
     HistoryCallback,
     QLearningTrainer,
     ReplayMemory,
+    TrainingStats,
     crossover,
     evaluate_population,
     fitness_function,
     genetic_algorithm,
-    get_active_qlearning_trainer,
     initialize_population,
     mutate,
     q_learning_algorithm,
     select_parents,
 )
+from .Visualization import draw_training_overlay
 
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 
 __all__ = [
     "AIController",
     "AIFactory",
-    "AIHandler",
-    "AILoader",
-    "AIModelLoadResult",
     "CallbackRLEnvironment",
     "CheckpointCallback",
     "DQNAgent",
     "EarlyStoppingCallback",
     "FunctionalFitnessEnvironment",
-    "GameFitnessBridge",
     "GeneticTrainer",
+    "GymnasiumEnvironment",
     "HistoryCallback",
     "IAIModel",
     "IEnvironment",
@@ -88,33 +81,37 @@ __all__ = [
     "PyTorchAdapter",
     "QLearningTrainer",
     "ReplayMemory",
+    "SUPPORTED_ACTIVATIONS",
     "SimpleNN",
     "SimpleNN_Pytorch",
     "SimpleNN_Tensorflow",
     "TargetSeekEnvironment",
     "TensorFlowAdapter",
     "TrainingResult",
+    "TrainingStats",
+    "__version__",
     "build_model",
     "clone_model",
     "crossover",
+    "draw_training_overlay",
     "evaluate_population",
     "fitness_function",
+    "from_canonical_weights",
     "genetic_algorithm",
-    "get_active_qlearning_trainer",
     "get_weights_np",
     "infer_architecture",
     "initialize_population",
+    "inspect_checkpoint",
+    "is_pyforge_model",
     "is_tf_model",
     "is_torch_model",
-    "load_genetic_model",
     "load_model",
-    "load_qlearning_model",
     "mutate",
     "q_learning_algorithm",
-    "save_genetic_model",
     "save_model",
-    "save_qlearning_model",
     "select_parents",
     "set_weights_np",
+    "to_canonical_weights",
+    "unpack_step_result",
     "wrap_model",
 ]

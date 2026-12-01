@@ -1,169 +1,113 @@
-# PyForgeAI
+# PyForgeAI 2.0
 
-[![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-4B32C3?logo=read-the-docs&logoColor=white)](https://deepwiki.com/Drakonosinc/PyForgeAI)
-[![PyPI version](https://img.shields.io/pypi/v/pyforgeai-engine.svg)](https://pypi.org/project/pyforgeai-engine/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
-[![PyTorch 2.0+](https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![PyTorch 2.6+](https://img.shields.io/badge/PyTorch-2.6%2B-EE4C2C.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**PyForgeAI** is a modular, multi-backend game AI training and inference library built for **Pygame** and real-time Python simulations. Designed around the `AIFactory`, `ITrainer`, and `IAIModel` patterns, it unifies **Neuroevolution (Genetic Algorithms)** and **Deep Q-Learning (Double-DQN)** into a clean, zero-boilerplate package with automatic HUD activation tracking and backward-compatible checkpoint serialization.
+**PyForgeAI** is a game AI library for Python and Pygame built around one idea: **your game keeps its own loop**. Connect Neuroevolution (`GeneticTrainer`) or Deep Q-Learning (`QLearningTrainer`) in under 10 lines with zero refactoring, live network visualization, and unified pickle-free `.pyforge` checkpoints compatible across **PyTorch** and **TensorFlow**.
 
 ---
 
 ## Features
 
-- **Unified Training Algorithms (`Trainers`)**:
-  - **`GeneticTrainer` (Neuroevolution)**: Elitism, multi-trial fitness averaging, uniform tensor crossover, **adaptive mutation scaling** on fitness stagnation, and periodic **random diversity injection**.
-  - **`QLearningTrainer` & `DQNAgent` (Deep Reinforcement Learning)**: Experience `ReplayMemory`, **Double-DQN** action evaluation, Huber/MSE loss, gradient clipping, and epsilon-greedy exploration decay.
-- **Multi-Backend Neural Networks & Adapters (`Models` & `Adapters`)**:
-  - Dynamic multi-layer perceptrons (`SimpleNN_Pytorch` & `SimpleNN_Tensorflow`) with configurable `hidden_sizes` and activation functions (`relu`, `tanh`, `leaky_relu`, `elu`).
-  - Built-in normalized layer-1 activation capture (`model.activations` in `[0, 1]`) for real-time HUD neural network rendering, with a headless fast-mode toggle (`record_activations=False`).
-  - `PyTorchAdapter`, `TensorFlowAdapter`, and `MockAdapter` implementing the unified `IAIModel` contract (`predict`, `predict_action`, `predict_probabilities`, `get_weights`, `set_weights`).
-- **Flexible Environment Integration (`Environments`)**:
-  - Works seamlessly with step-by-step Gym-like environments (`IEnvironment`), pure fitness callables (`fn(model) -> float`), or legacy Pygame loops (`game.run_with_model()` via `GameFitnessBridge`).
-- **Smart Checkpoint Serialization (`Serialization`)**:
-  - Automatic architecture metadata persistence and legacy layer remapping (`fc1`/`fc2` $\rightarrow$ `hidden_layers.*`) via `save_model`, `load_model`, and configuration-driven `AILoader`.
-- **Training Lifecycle Callbacks**:
-  - Built-in `EarlyStoppingCallback`, `CheckpointCallback`, and `HistoryCallback`.
-
----
-
-## Architecture
-
-```mermaid
-flowchart TD
-    Factory["AIFactory"] --> Models["Models (SimpleNN_Pytorch / SimpleNN_Tensorflow)"]
-    Factory --> Adapters["Adapters (PyTorchAdapter / TensorFlowAdapter / MockAdapter)"]
-    Factory --> Trainers["Trainers (GeneticTrainer / QLearningTrainer)"]
-    Factory --> Controller["AIController (Runtime Inference & Episodic DQN State)"]
-
-    Trainers --> Env["Environments (IEnvironment / IFitnessEnvironment / GameFitnessBridge)"]
-    Trainers --> Callbacks["Callbacks (EarlyStopping / Checkpoint / History)"]
-    Controller --> Adapters
-    Adapters --> Serializer["Serialization (save_model / load_model / AILoader)"]
-```
+- **Frame-by-Frame Integration (`select_action`, `reward`, `end_episode`)**:
+  - Works identically for `GeneticTrainer` and `QLearningTrainer` without wrapping your game inside a callback.
+  - Supports **simultaneous populations** (`for i, bird in trainer.alive(birds): ...`) out of the box.
+- **Unified Multi-Backend Support (PyTorch & TensorFlow Parity)**:
+  - `SimpleNN_Pytorch` and `SimpleNN_Tensorflow` share identical layer semantics and activations (`relu`, `tanh`, `sigmoid`, `leaky_relu` with slope `0.01`, `elu` with alpha `1.0`) and optional `output_activation`.
+  - Both `GeneticTrainer` and `QLearningTrainer` (`DQNAgent` with `tf.GradientTape`) run natively on either backend.
+- **Pickle-Free `.pyforge` Checkpoints**:
+  - Single ZIP+NPY archive storing architecture, activations, weights, score, and trainer state (`save_model` / `load_model`).
+  - Atomic writes (`os.replace`), `only_if_better` protection against overwriting stronger champions, strict shape checking, and seamless cross-backend loading.
+- **Action Modes & Environments**:
+  - Discrete (including single-neuron `output_size=1` threshold/sigmoid), `multi_binary`, and `continuous` (with `action_bounds`).
+  - Built-in `TargetSeekEnvironment`, `CallbackRLEnvironment`, `FunctionalFitnessEnvironment`, and `GymnasiumEnvironment` (`terminated` vs `truncated` separated).
+- **Live Observability (`trainer.stats` & `trainer.draw`)**:
+  - Real-time Pygame HUD rendering live node activations, weight connections, score history, and diagnostic warnings (unnormalized inputs, constant reward, stagnation), plus `trainer.stats.export_csv(path)`.
 
 ---
 
 ## Installation
 
-### From PyPI
-```bash
-pip install pyforgeai-engine
-```
-
-### Local Editable Install (for development or local game projects)
 ```bash
 pip install -e .
 ```
 
-Optional TensorFlow backend support:
+With optional extras:
 ```bash
-pip install -e ".[tensorflow]"
+pip install -e ".[tensorflow,pygame,gymnasium]"
 ```
 
 ---
 
-## Quickstart
-
-### 1. Neuroevolution (`GeneticTrainer`)
+## Quickstart: Your Game Keeps Its Loop
 
 ```python
-from pyforgeai import AIFactory, EarlyStoppingCallback, TargetSeekEnvironment, save_model
+from pyforgeai import AIFactory
 
-env = TargetSeekEnvironment(max_steps=80, seed=42)
+factory = AIFactory({"input_size": 4, "output_size": 2, "hidden_sizes": [16, 16]})
+trainer = factory.create_GeneticTrainer(population_size=50, save_path="bird.pyforge")
+# Swap to Deep Q-Learning with a single line:
+# trainer = factory.create_QLearningTrainer(save_path="bird.pyforge")
 
-factory = AIFactory({
-    "type_model": "Pytorch",
-    "input_size": env.state_size,
-    "output_size": env.action_size,
-    "hidden_sizes": [16, 16],
-})
-
-trainer = factory.create_GeneticTrainer(
-    generations=50,
-    population_size=20,
-    elitism=2,
-    num_trials=3,
-    adaptive_mutation=True,
-    diversity_interval=10,
-    callbacks=[EarlyStoppingCallback(patience=10)],
-)
-
-result = trainer.train_with_result(env)
-save_model(result.best_model, "AI/best_genetic_model.pth")
+while running:
+    state = [bird.y, bird.vel, pipe.dist, pipe.gap_y]
+    if trainer.select_action(state) == 1:
+        bird.jump()
+    game.update()
+    trainer.reward(0.1)
+    if bird.dead:
+        trainer.end_episode()
+        game.reset()
+    game.draw(screen)
+    trainer.draw(screen, (10, 10))  # optional live network + score HUD
 ```
 
-### 2. Deep Q-Learning (`QLearningTrainer` / `DQNAgent`)
+### Simultaneous Population
 
 ```python
-from pyforgeai import AIFactory, TargetSeekEnvironment
-
-env = TargetSeekEnvironment(max_steps=80)
-factory = AIFactory({
-    "input_size": env.state_size,
-    "output_size": env.action_size,
-    "hidden_sizes": [32, 32],
-})
-
-dqn_trainer = factory.create_QLearningTrainer(
-    episodes=200,
-    lr=1e-3,
-    gamma=0.99,
-    epsilon_start=1.0,
-    epsilon_end=0.02,
-    epsilon_decay=0.995,
-    double_dqn=True,
-    save_path="AI/best_dqn_model.pth",
-)
-
-result = dqn_trainer.train_environment_with_result(env)
+birds = [Bird() for _ in range(trainer.population_size)]
+for i, bird in trainer.alive(birds):
+    if trainer.select_action(bird.state(), agent=i) == 1:
+        bird.jump()
+    bird.update()
+    trainer.reward(0.1, agent=i)
+    if bird.dead:
+        trainer.end_episode(agent=i)
+if trainer.generation_finished:
+    birds = [Bird() for _ in range(trainer.population_size)]
 ```
 
-### 3. Runtime Inference in Pygame (`AIController`)
+### Inference From Saved Model
 
 ```python
-from pyforgeai import AIController, load_model
-
-model = load_model("AI/best_genetic_model.pth", "Pytorch")
-
-controller = AIController(
-    state_provider=lambda: game.get_observation_array(),
-    action_dispatcher=lambda action_idx: game.apply_ai_action(action_idx),
-)
-controller.set_runtime_model(model)
-
-# Inside your Pygame loop:
-chosen_action = controller.select_action(deterministic=True)
+controller = factory.create_Controller(model="bird.pyforge")
+action = controller.select_action(state)
 ```
 
 ---
 
-## Running the Showcase Demo & Unit Tests
+## Examples, Demo & Tests
 
-Run the standalone training and inference showcase:
+Run the showcase demo:
 ```bash
 python demo_ai_training.py
 ```
 
-Run the automated test suite:
+Run the Pygame examples (pass `--headless --frames 180` for automated headless runs):
 ```bash
-python -m unittest discover -s tests -v
+python examples/flappy_bird.py
+python examples/snake.py --algo dqn
+python examples/pong.py
 ```
 
-Build `.whl` and `.tar.gz` distributions for PyPI:
+Run the test suite:
 ```bash
-pip install build twine
-python -m build
-twine upload dist/*
+python -m unittest discover -s tests -v
 ```
 
 ---
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
-
-## Author
-
-Developed by [Drakonosinc](https://github.com/Drakonosinc)
+MIT License — see [LICENSE](LICENSE).
