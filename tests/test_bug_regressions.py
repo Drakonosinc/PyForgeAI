@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import pickle
 import sys
 import tempfile
 import unittest
@@ -374,7 +375,7 @@ class TestBugRegressions(unittest.TestCase):
 
             evil_pth = os.path.join(tmp_dir, "evil.pth")
             torch.save({"bad": EvilPayload()}, evil_pth)
-            with self.assertRaises(Exception):
+            with self.assertRaises(pickle.UnpicklingError):
                 load_model(evil_pth)
 
     @unittest.skipIf(not HAS_TF, "TensorFlow not installed")

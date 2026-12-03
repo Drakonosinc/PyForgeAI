@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.0.1] - 2026-12-03
+
+### Fixed
+- **`load_model()` ZIP `.pth` routing**: Aligned `load_model()` with `inspect_checkpoint()` so ZIP archives without `manifest.json` are only routed to `_load_legacy_npz()` when they contain `.npy` entries, allowing modern PyTorch ZIP `.pth` checkpoints (saved via `torch.save(...)`) to fall through to `_load_legacy_pth()` with `weights_only=True`.
+
 ## [2.0.0] - 2026-12-01
 
 ### Added

@@ -375,7 +375,51 @@ def load_model(
     if zipfile.is_zipfile(resolved_path):
         with zipfile.ZipFile(resolved_path, mode="r") as zf:
             names = zf.namelist()
-        if "manifest.json" not in names:
+        if "manifest.json" in names:
+            manifest, weights = _read_pyforge_zip(resolved_path)
+            model_kind = manifest.get("model_kind", "pyforge_mlp")
+
+            if model_kind == "custom":
+                if model is None:
+                    custom_cls = manifest.get("custom_class", "CustomModel")
+                    raise ValueError(
+                        f"Checkpoint '{resolved_path}' stores a custom model ({custom_cls}). "
+                        "Pass an instantiated model via `load_model(path, model=my_model)`."
+                    )
+                set_weights_np(model, weights)
+                return model
+
+            arch = manifest["architecture"]
+            _validate_explicit_arch(arch, input_size, output_size, hidden_sizes)
+
+            if model is not None:
+                inner = model.get_internal_model() if hasattr(model, "get_internal_model") else model
+                if is_pyforge_model(inner):
+                    target_backend, m_in, m_out, m_hidden = infer_architecture(inner)
+                    _validate_explicit_arch(arch, m_in, m_out, m_hidden)
+                elif is_torch_model(inner):
+                    target_backend = "Pytorch"
+                elif is_tf_model(inner):
+                    target_backend = "Tensorflow"
+                else:
+                    raise TypeError(f"Unsupported target model type '{type(inner).__name__}'.")
+                set_weights_np(inner, from_canonical_weights(weights, target_backend))
+                return model
+
+            target_backend = normalize_backend_name(backend or manifest.get("backend", "Pytorch"))
+            built = build_model(
+                target_backend,
+                int(arch["input_size"]),
+                int(arch["output_size"]),
+                hidden_sizes=arch["hidden_sizes"],
+                activation=arch.get("activation", "relu"),
+                output_activation=arch.get("output_activation"),
+                record_activations=record_activations,
+            )
+            set_weights_np(built, from_canonical_weights(weights, target_backend))
+            return built
+
+        if any(n.endswith(".npy") for n in names):
             return _load_legacy_npz(
                 resolved_path,
                 backend=backend,
@@ -385,49 +429,6 @@ def load_model(
                 hidden_sizes=hidden_sizes,
                 record_activations=record_activations,
             )
-
-        manifest, weights = _read_pyforge_zip(resolved_path)
-        model_kind = manifest.get("model_kind", "pyforge_mlp")
-
-        if model_kind == "custom":
-            if model is None:
-                custom_cls = manifest.get("custom_class", "CustomModel")
-                raise ValueError(
-                    f"Checkpoint '{resolved_path}' stores a custom model ({custom_cls}). "
-                    "Pass an instantiated model via `load_model(path, model=my_model)`."
-                )
-            set_weights_np(model, weights)
-            return model
-
-        arch = manifest["architecture"]
-        _validate_explicit_arch(arch, input_size, output_size, hidden_sizes)
-
-        if model is not None:
-            inner = model.get_internal_model() if hasattr(model, "get_internal_model") else model
-            if is_pyforge_model(inner):
-                target_backend, m_in, m_out, m_hidden = infer_architecture(inner)
-                _validate_explicit_arch(arch, m_in, m_out, m_hidden)
-            elif is_torch_model(inner):
-                target_backend = "Pytorch"
-            elif is_tf_model(inner):
-                target_backend = "Tensorflow"
-            else:
-                raise TypeError(f"Unsupported target model type '{type(inner).__name__}'.")
-            set_weights_np(inner, from_canonical_weights(weights, target_backend))
-            return model
-
-        target_backend = normalize_backend_name(backend or manifest.get("backend", "Pytorch"))
-        built = build_model(
-            target_backend,
-            int(arch["input_size"]),
-            int(arch["output_size"]),
-            hidden_sizes=arch["hidden_sizes"],
-            activation=arch.get("activation", "relu"),
-            output_activation=arch.get("output_activation"),
-            record_activations=record_activations,
-        )
-        set_weights_np(built, from_canonical_weights(weights, target_backend))
-        return built
 
     return _load_legacy_pth(
         resolved_path,
